@@ -1,0 +1,51 @@
+name: iOS unsigned beta checks
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: beta-build
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify source allowlist
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          files = {str(p) for p in Path('ios').rglob('*') if p.is_file()}
+          assert files == {'ios/project.yml', 'ios/scripts/generate-icon.py', 'ios/CryptoWave/CryptoWaveApp.swift', 'ios/CryptoWave/CoinUniverse.swift', 'ios/CryptoWave/OfflineSignalResultsView.swift'}, files
+          src = Path('ios/CryptoWave/OfflineSignalResultsView.swift').read_text()
+          assert 'https://api.coinlore.net/api/ticker/?id=90,80' in src
+          assert 'rights blocked' in src
+          assert 'coinbase.com' not in src.lower()
+          assert Path('ios/CryptoWave/CoinUniverse.swift').read_text().count('ResearchAsset(id:') == 32
+          print('Sanitized source allowlist and candidate count verified')
+          PY
+      - name: Verify icon
+        run: cd ios && python3 scripts/generate-icon.py --root . --self-test
+      - name: Generate project
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          cd ios && xcodegen generate
+      - name: Compile unsigned simulator
+        run: |
+          cd ios
+          xcodebuild -project CryptoWave.xcodeproj -scheme CryptoWave -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/cryptowave-preview" CODE_SIGNING_ALLOWED=NO build
+      - name: Verify compiled bundle
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, plistlib
+          app=pathlib.Path(os.environ['RUNNER_TEMP'])/'cryptowave-preview/Build/Products/Debug-iphonesimulator/CryptoWave.app'
+          assert (app/'Assets.car').is_file()
+          p=plistlib.loads((app/'Info.plist').read_bytes())
+          assert p['CFBundleIdentifier']=='com.cryptowave.intelligence'
+          assert not p.get('UIBackgroundModes')
+          assert not p.get('BGTaskSchedulerPermittedIdentifiers')
+          assert p['CFBundleShortVersionString']=='0.14'
+          print('Bundle, icon asset and disabled background activity verified')
+          PY
