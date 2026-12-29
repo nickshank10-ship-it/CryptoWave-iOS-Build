@@ -11,6 +11,8 @@ targets:
       path: CryptoWave/Info.plist
       properties:
         CFBundleDisplayName: CryptoWave
+        CFBundleShortVersionString: '$(MARKETING_VERSION)'
+        CFBundleVersion: '$(CURRENT_PROJECT_VERSION)'
         ITSAppUsesNonExemptEncryption: false
         UILaunchScreen: {}
     settings:
