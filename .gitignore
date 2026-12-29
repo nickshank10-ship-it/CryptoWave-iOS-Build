@@ -1,0 +1,10 @@
+ios/CryptoWave.xcodeproj/
+ios/CryptoWave/Assets.xcassets/
+ios/CryptoWave/Info.plist
+*.ipa
+*.xcarchive
+*.p12
+*.p8
+*.mobileprovision
+.env
+DerivedData/
