@@ -1,0 +1,84 @@
+name: Internal TestFlight (Apple cloud signing)
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_internal_only:
+        description: Confirm internal-only TestFlight upload using Apple-managed signing
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: beta-build
+  cancel-in-progress: false
+jobs:
+  archive:
+    if: github.ref == 'refs/heads/main' && inputs.confirm_internal_only
+    runs-on: macos-latest
+    timeout-minutes: 25
+    environment: internal-testflight
+    env:
+      APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+      APPLE_BUNDLE_ID: com.cryptowave.intelligence
+      PRIVACY_URL: ${{ vars.CRYPTOWAVE_PRIVACY_URL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate sanitized sources and unsigned build
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          files = {str(p) for p in Path('ios').rglob('*') if p.is_file()}
+          assert files == {'ios/project.yml', 'ios/scripts/generate-icon.py', 'ios/CryptoWave/CryptoWaveApp.swift', 'ios/CryptoWave/CoinUniverse.swift', 'ios/CryptoWave/OfflineSignalResultsView.swift'}, files
+          assert 'rights blocked' in Path('ios/CryptoWave/OfflineSignalResultsView.swift').read_text()
+          PY
+          cd ios
+          python3 scripts/generate-icon.py --root . --self-test
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate
+          xcodebuild -project CryptoWave.xcodeproj -scheme CryptoWave -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+      - name: Archive and upload via Apple-managed signing
+        env:
+          ASC_KEY_ID: ${{ secrets.CW_CLOUD_ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.CW_CLOUD_ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.CW_CLOUD_ASC_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in APPLE_TEAM_ID ASC_KEY_ID ASC_ISSUER_ID ASC_PRIVATE_KEY PRIVACY_URL; do
+            if [[ -z "${!name}" ]]; then echo "::error::Missing configuration: $name"; exit 1; fi
+          done
+          [[ "$APPLE_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]
+          [[ "$ASC_KEY_ID" =~ ^[A-Za-z0-9]+$ ]]
+          [[ "$PRIVACY_URL" =~ ^https://[^[:space:]]+$ ]]
+          xcodebuild -help > "$RUNNER_TEMP/xcodebuild-help.txt" 2>&1 || true
+          grep -q testFlightInternalTestingOnly "$RUNNER_TEMP/xcodebuild-help.txt"
+          umask 077
+          dir="$RUNNER_TEMP/cw-cloud-sign"
+          mkdir -p "$dir"
+          trap 'rm -rf "$dir"' EXIT
+          printf '%s\n' "$ASC_PRIVATE_KEY" > "$dir/AuthKey_${ASC_KEY_ID}.p8"
+          unset ASC_PRIVATE_KEY
+          auth=(-allowProvisioningUpdates -authenticationKeyPath "$dir/AuthKey_${ASC_KEY_ID}.p8" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+          cd ios
+          xcodebuild -project CryptoWave.xcodeproj -scheme CryptoWave -configuration Release -destination 'generic/platform=iOS' -archivePath "$dir/CryptoWave.xcarchive" DEVELOPMENT_TEAM="$APPLE_TEAM_ID" PRODUCT_BUNDLE_IDENTIFIER="$APPLE_BUNDLE_ID" CURRENT_PROJECT_VERSION="1400.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" CODE_SIGN_STYLE=Automatic INFOPLIST_KEY_CryptoWavePrivacyURL="$PRIVACY_URL" "${auth[@]}" archive
+          python3 - <<'PY'
+          import os,pathlib,plistlib
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'cw-cloud-sign'
+          app=root/'CryptoWave.xcarchive/Products/Applications/CryptoWave.app'
+          p=plistlib.loads((app/'Info.plist').read_bytes())
+          assert p['CFBundleIdentifier']==os.environ['APPLE_BUNDLE_ID']
+          assert p['CFBundleShortVersionString']=='0.14'
+          assert not p.get('UIBackgroundModes') and not p.get('BGTaskSchedulerPermittedIdentifiers')
+          assert (app/'Assets.car').is_file()
+          options=dict(method='app-store-connect',signingStyle='automatic',teamID=os.environ['APPLE_TEAM_ID'],destination='upload',manageAppVersionAndBuildNumber=False,testFlightInternalTestingOnly=True)
+          (root/'ExportOptions.plist').write_bytes(plistlib.dumps(options))
+          PY
+          xcodebuild -exportArchive -archivePath "$dir/CryptoWave.xcarchive" -exportPath "$dir/export" -exportOptionsPlist "$dir/ExportOptions.plist" "${auth[@]}"
+      - name: Clean ephemeral files
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/cw-cloud-sign"
